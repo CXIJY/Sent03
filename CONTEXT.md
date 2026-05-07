@@ -1,3 +1,3 @@
-当前正在做什么：为 Senta03 项目建立 Git 备份。
-上次停在哪个位置：已初始化首个提交 `fc5d097`，远端已设置为 `git@github.com:CXIJY/Sent03.git`，并生成本地备份包 `E:\zxc\KZ\Sent03_backup_20260507.bundle`。
-近期的关键决定和原因：由于本机没有对应的 SSH 私钥，GitHub 返回 `Permission denied (publickey)`，因此先完成本地提交和 bundle 备份，远端推送留待私钥补齐后执行。
+当前正在做什么：把采集卡 CSV 查看脚本改成 matplotlib 快速版。
+上次停在哪个位置：`csv.py` 已重写为 matplotlib + numpy 版本，支持快速读取、通道勾选、手动范围输入和工具栏缩放。
+近期的关键决定和原因：旧版 tkinter 自绘在大 CSV 上加载和刷新都偏慢；改用 numpy 读表、matplotlib 显示后，代码更短，缩放体验也更直接。

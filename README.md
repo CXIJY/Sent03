@@ -8,10 +8,12 @@
 - 点击结束后会停止本次采集，采到的数据可以保存成 CSV 文件。
 - 搜索设备时，程序现在按官方手册的状态查询广播命令执行。
 - 多网卡环境下，如果手动选错本机 IP，程序会自动回退尝试其他本机地址。
+- 另外提供 `csv.py` 查看脚本，可直接打开采集卡导出的 CSV，快速绘制波形并按时间、电压范围放大查看。
 
 ## 技术架构
 - `SENT03.py` 是主程序，负责界面、设备通信、实时显示和 CSV 保存。
 - `SENT03.py` 里的网络界面同时管理“上位机 IP/端口”和“采集模块 IP/端口”，与官方 DEMO 的操作方式保持一致。
+- `csv.py` 是基于 matplotlib 和 numpy 的 CSV 波形查看工具，负责快速读取采集卡导出的文件并显示缩放后的波形。
 - `example/example.cpp` 是原始 C++ 示例，提供 UDP 控制命令格式。
 - `example/*.m` 是原始数据解析示例，用来确认数据包拆分方式。
 - `软件用户手册_SNET03.pdf` 和 `硬件用户手册_SNET03.pdf` 用来确认官方通信协议和网络连接方式。
@@ -25,6 +27,18 @@
 ```powershell
 python -m venv .venv
 .\.venv\bin\python SENT03.py
+```
+
+查看已保存的 CSV 波形：
+
+```powershell
+.\.venv\bin\python csv.py
+```
+
+如果当前运行环境里还没有安装 `matplotlib` 和 `numpy`，先安装：
+
+```powershell
+.\.venv\bin\python -m pip install matplotlib numpy
 ```
 
 如果你的环境生成的是 Windows 默认结构，也可以使用：
@@ -42,6 +56,7 @@ python -m venv .venv
 
 ```powershell
 .\.venv\bin\python -m py_compile SENT03.py
+.\.venv\bin\python -m py_compile csv.py
 ```
 
 - 导入检查：
@@ -66,4 +81,6 @@ python -m venv .venv
 - 已完成：采样率、量程、通道可改
 - 已完成：开始采集、结束采集、实时波形显示
 - 已完成：CSV 保存
+- 已完成：CSV 波形查看和区域放大
+- 已完成：CSV 波形查看脚本改为 matplotlib 快速版
 - 待办：真机确认设备搜索和停止采集在实际网络环境中的表现
