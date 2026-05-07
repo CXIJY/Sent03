@@ -19,11 +19,13 @@ MISSING_DEPENDENCY: Exception | None = None
 
 try:
     import matplotlib.pyplot as plt
+    from matplotlib import font_manager
     from matplotlib.widgets import Button, CheckButtons, TextBox
     import numpy as np
 except ImportError as exc:  # pragma: no cover - 依赖缺失时只在运行期提示
     MISSING_DEPENDENCY = exc
     plt = None
+    font_manager = None
     Button = None
     CheckButtons = None
     TextBox = None
@@ -67,6 +69,31 @@ def ensure_dependencies() -> None:
         "当前 Python 环境缺少 matplotlib 或 numpy。"
         " 请先在运行这个脚本的环境里安装它们。"
     ) from MISSING_DEPENDENCY
+
+
+def configure_matplotlib_fonts() -> None:
+    """为绘图窗口优先选择可显示中文的字体。"""
+    candidate_fonts = [
+        "Microsoft YaHei",
+        "Microsoft JhengHei",
+        "SimHei",
+        "Noto Sans CJK SC",
+        "Source Han Sans SC",
+        "WenQuanYi Zen Hei",
+        "Arial Unicode MS",
+    ]
+
+    available_font_names = {
+        font.name
+        for font in font_manager.fontManager.ttflist
+    }
+    selected_fonts = [font_name for font_name in candidate_fonts if font_name in available_font_names]
+    if not selected_fonts:
+        selected_fonts = ["DejaVu Sans"]
+
+    plt.rcParams["font.sans-serif"] = selected_fonts + ["DejaVu Sans"]
+    plt.rcParams["font.family"] = "sans-serif"
+    plt.rcParams["axes.unicode_minus"] = False
 
 
 def choose_csv_file() -> str:
@@ -203,18 +230,18 @@ class CsvPlotApp:
         for label, channel_name in zip(self.check_buttons.labels, self.data.channel_names()):
             label.set_color(self.channel_colors[channel_name])
 
-        x_start_axis = self.figure.add_axes([0.79, 0.45, 0.085, 0.045])
-        x_end_axis = self.figure.add_axes([0.885, 0.45, 0.085, 0.045])
-        y_min_axis = self.figure.add_axes([0.79, 0.37, 0.085, 0.045])
-        y_max_axis = self.figure.add_axes([0.885, 0.37, 0.085, 0.045])
+        x_start_axis = self.figure.add_axes([0.83, 0.47, 0.14, 0.045])
+        x_end_axis = self.figure.add_axes([0.83, 0.41, 0.14, 0.045])
+        y_min_axis = self.figure.add_axes([0.83, 0.35, 0.14, 0.045])
+        y_max_axis = self.figure.add_axes([0.83, 0.29, 0.14, 0.045])
 
         self.x_start_box = TextBox(x_start_axis, "开始时间")
         self.x_end_box = TextBox(x_end_axis, "结束时间")
         self.y_min_box = TextBox(y_min_axis, "最小电压")
         self.y_max_box = TextBox(y_max_axis, "最大电压")
 
-        apply_axis = self.figure.add_axes([0.79, 0.29, 0.085, 0.05])
-        reset_axis = self.figure.add_axes([0.885, 0.29, 0.085, 0.05])
+        apply_axis = self.figure.add_axes([0.79, 0.21, 0.085, 0.05])
+        reset_axis = self.figure.add_axes([0.885, 0.21, 0.085, 0.05])
         self.apply_button = Button(apply_axis, "应用范围")
         self.reset_button = Button(reset_axis, "重置范围")
 
@@ -409,6 +436,7 @@ class CsvPlotApp:
 def main() -> None:
     """启动 CSV 波形查看器。"""
     ensure_dependencies()
+    configure_matplotlib_fonts()
 
     file_text = sys.argv[1] if len(sys.argv) > 1 else ""
     if not file_text:

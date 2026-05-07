@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import queue
 import socket
+import subprocess
 import sys
 import sysconfig
 import threading
@@ -21,8 +22,9 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 BASE_DIR = Path(__file__).resolve().parent
 TARGET_STAGE_VOLTAGE = 75.0
-CAPTURE_DRAIN_SECONDS = 0.15
 LOG_POLL_MS = 100
+CAPTURE_SOCKET_TIMEOUT_S = 0.01
+STAGE_FAST_POLL_INTERVAL_S = 0.01
 
 
 def load_local_module(module_name: str, file_name: str):
@@ -93,8 +95,10 @@ class CardCaptureSession:
         self.sample_count = 0
         self.local_ip_used = settings.local_ip
         self.start_command_time = 0.0
+        self.stop_command_time = 0.0
         self.captured_data = {name: [] for name, _ in CARD_MODULE.CHANNEL_ORDER}
         self._socket: socket.socket | None = None
+        self._recording_enabled = threading.Event()
 
     def prepare(self) -> None:
         """这个函数用于打开 UDP 链路，并提前完成采集前配置。"""
@@ -107,7 +111,7 @@ class CardCaptureSession:
         ):
             capture_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
-                capture_socket.settimeout(0.2)
+                capture_socket.settimeout(CAPTURE_SOCKET_TIMEOUT_S)
                 CARD_MODULE.bind_receive_socket(capture_socket, self.settings.local_port, local_ip)
                 capture_socket.connect((self.settings.ip, self.settings.port))
 
@@ -148,6 +152,27 @@ class CardCaptureSession:
             return None
         return packet
 
+    def clear_pending_packets(self) -> None:
+        """这个函数用于在正式开始前清掉可能残留的旧数据包。"""
+        if self._socket is None:
+            raise RuntimeError("采集卡尚未完成准备。")
+
+        previous_timeout = self._socket.gettimeout()
+        try:
+            self._socket.settimeout(0.0)
+            while True:
+                try:
+                    packet = self._socket.recv(CARD_MODULE.RECV_BUFFER_SIZE)
+                except BlockingIOError:
+                    break
+                except socket.timeout:
+                    break
+
+                if not packet:
+                    break
+        finally:
+            self._socket.settimeout(previous_timeout)
+
     def _append_packet(self, packet: bytes) -> None:
         """这个函数用于把一包数据解码并追加到缓存里。"""
         channel_data = CARD_MODULE.decode_packet(packet, self.settings)
@@ -161,27 +186,43 @@ class CardCaptureSession:
         if self.active_channels:
             self.sample_count = len(self.captured_data[self.active_channels[0]])
 
-    def run_capture(self, start_barrier: threading.Barrier, stop_event: threading.Event) -> None:
-        """这个函数用于等待同步启动信号后开始收包，直到收到停止信号。"""
+    def enable_recording(self) -> None:
+        """这个函数用于允许采集线程开始把数据写入缓存。"""
+        self._recording_enabled.set()
+
+    def start_capture(self) -> float:
+        """这个函数用于向采集卡发送开始采集命令。"""
         if self._socket is None:
             raise RuntimeError("采集卡尚未完成准备。")
 
-        start_barrier.wait()
         self._socket.sendall(CARD_MODULE.build_start_command())
         self.start_command_time = time.perf_counter()
+        return self.start_command_time
 
-        while not stop_event.is_set():
-            packet = self._receive_valid_packet()
-            if packet is None:
-                continue
-            self._append_packet(packet)
+    def stop_capture(self) -> float:
+        """这个函数用于向采集卡发送停止采集命令。"""
+        if self._socket is None:
+            raise RuntimeError("采集卡尚未完成准备。")
 
         self._socket.sendall(CARD_MODULE.build_stop_command())
-        drain_deadline = time.monotonic() + CAPTURE_DRAIN_SECONDS
-        while time.monotonic() < drain_deadline:
+        self.stop_command_time = time.perf_counter()
+        return self.stop_command_time
+
+    def run_capture(self, stop_event: threading.Event) -> None:
+        """这个函数用于持续收包，直到收到停止信号。"""
+        if self._socket is None:
+            raise RuntimeError("采集卡尚未完成准备。")
+
+        while True:
+            if stop_event.is_set():
+                break
             packet = self._receive_valid_packet()
             if packet is None:
                 continue
+            if not self._recording_enabled.is_set():
+                continue
+            if stop_event.is_set():
+                break
             self._append_packet(packet)
 
     def stop_only(self) -> None:
@@ -212,7 +253,7 @@ class SyncCoordinator:
         self.logger = logger
 
     def _move_stage_to_voltage(self, target_voltage: float) -> tuple[float, float]:
-        """这个函数用于尽快下发位移台电压命令，并等待到位。"""
+        """这个函数用于尽快下发位移台电压命令，并高频等待到位。"""
         with self.controller._lock:
             if not self.controller.is_connected():
                 raise KinesisError("位移台尚未连接。")
@@ -224,8 +265,34 @@ class SyncCoordinator:
                 f"设置输出电压为 {target_voltage:.2f}V",
             )
             command_time = time.perf_counter()
-            actual_units = self.controller._wait_for_output_voltage(target_units)
+            actual_units = self._wait_for_output_voltage_fast(serial_number, target_units)
             return command_time, self.controller._units_to_voltage(actual_units)
+
+    def _wait_for_output_voltage_fast(self, serial_number: bytes, target_units: int) -> int:
+        """这个函数用于比默认逻辑更快地确认位移台是否到位。"""
+        deadline = time.monotonic() + STAGE_MODULE.VOLTAGE_TIMEOUT_S
+        current_units = 0
+
+        while time.monotonic() < deadline:
+            self.controller._check_result(
+                self.controller._dll.PCC_RequestOutputVoltage(serial_number),
+                "请求输出电压",
+            )
+            time.sleep(STAGE_FAST_POLL_INTERVAL_S)
+            current_units = int(self.controller._dll.PCC_GetOutputVoltage(serial_number))
+            if abs(current_units - target_units) <= STAGE_MODULE.VOLTAGE_TOLERANCE_UNITS:
+                return current_units
+
+        raise KinesisError(
+            f"输出电压未在限定时间内到达目标值，目标电压：{self.controller._units_to_voltage(target_units):.2f} V"
+        )
+
+    def _start_stage_and_card_together(self, session: CardCaptureSession) -> tuple[float, float, float]:
+        """这个函数用于在同一处紧挨着发出采集卡开始和位移台开始命令。"""
+        session.enable_recording()
+        capture_command_time = session.start_capture()
+        stage_command_time, reached_voltage = self._move_stage_to_voltage(TARGET_STAGE_VOLTAGE)
+        return capture_command_time, stage_command_time, reached_voltage
 
     def _build_csv_path(self, output_dir: Path, file_prefix: str) -> Path:
         """这个函数用于生成本轮采集的保存路径。"""
@@ -256,28 +323,17 @@ class SyncCoordinator:
         """这个函数用于完成一次完整同步采集。"""
         output_dir.mkdir(parents=True, exist_ok=True)
         session = CardCaptureSession(settings)
-        start_barrier = threading.Barrier(3)
         stop_event = threading.Event()
         errors: queue.Queue[Exception] = queue.Queue()
         stage_result: dict[str, float] = {}
 
         def capture_worker() -> None:
             try:
-                session.run_capture(start_barrier, stop_event)
-            except Exception as exc:
-                errors.put(exc)
-
-        def stage_worker() -> None:
-            try:
-                start_barrier.wait()
-                command_time, reached_voltage = self._move_stage_to_voltage(TARGET_STAGE_VOLTAGE)
-                stage_result["command_time"] = command_time
-                stage_result["reached_voltage"] = reached_voltage
+                session.run_capture(stop_event)
             except Exception as exc:
                 errors.put(exc)
 
         capture_thread = threading.Thread(target=capture_worker, daemon=True)
-        stage_thread = threading.Thread(target=stage_worker, daemon=True)
 
         try:
             self.logger("位移台回到 0V，准备开始新一轮同步。")
@@ -285,18 +341,22 @@ class SyncCoordinator:
 
             self.logger("采集卡开始预配置，等待同步启动。")
             session.prepare()
+            session.clear_pending_packets()
             self.logger(f"采集卡已准备完成，当前本机地址 {session.local_ip_used}。")
 
             capture_thread.start()
-            stage_thread.start()
             self.logger("同步启动：位移台上升，采集卡同时开始采集。")
-            start_barrier.wait()
+            (
+                stage_result["capture_command_time"],
+                stage_result["command_time"],
+                stage_result["reached_voltage"],
+            ) = self._start_stage_and_card_together(session)
 
-            stage_thread.join()
             if not errors.empty():
                 raise errors.get()
 
             self.logger("位移台已到 75V，通知采集卡停止采集。")
+            session.stop_capture()
             stop_event.set()
             capture_thread.join()
             if not errors.empty():
@@ -324,8 +384,6 @@ class SyncCoordinator:
             session.stop_only()
             if capture_thread.is_alive():
                 capture_thread.join(timeout=1.0)
-            if stage_thread.is_alive():
-                stage_thread.join(timeout=1.0)
             try:
                 self.controller.reset_to_zero()
             except Exception:
@@ -368,6 +426,7 @@ class SyncApp(tk.Tk):
         self.range_var = tk.StringVar(value="±10V")
         self.save_dir_var = tk.StringVar(value=str(BASE_DIR))
         self.file_prefix_var = tk.StringVar(value="sync")
+        self.plot_csv_path_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="状态：等待连接")
 
         self.channel_vars = {
@@ -439,9 +498,17 @@ class SyncApp(tk.Tk):
             row=5, column=2, columnspan=2, sticky="w", pady=4
         )
 
+        ttk.Label(form_frame, text="绘图 CSV").grid(row=6, column=0, sticky="w", pady=4)
+        ttk.Entry(form_frame, textvariable=self.plot_csv_path_var).grid(
+            row=6, column=1, columnspan=2, sticky="ew", pady=4
+        )
+        ttk.Button(form_frame, text="选择 CSV", command=self._choose_plot_csv).grid(
+            row=6, column=3, sticky="ew", pady=4
+        )
+
         button_frame = ttk.Frame(self, padding=(16, 0, 16, 12))
         button_frame.grid(row=1, column=0, sticky="ew")
-        for index in range(5):
+        for index in range(6):
             button_frame.columnconfigure(index, weight=1)
 
         self.connect_button = ttk.Button(button_frame, text="连接位移台", command=self._start_connect)
@@ -456,7 +523,11 @@ class SyncApp(tk.Tk):
         self.disconnect_button = ttk.Button(button_frame, text="断开位移台", command=self._start_disconnect)
         self.disconnect_button.grid(row=0, column=3, sticky="ew", padx=8)
 
-        ttk.Button(button_frame, text="退出", command=self._handle_close).grid(row=0, column=4, sticky="ew", padx=(8, 0))
+        ttk.Button(button_frame, text="打开 CSV 绘图", command=self._open_plot_csv).grid(
+            row=0, column=4, sticky="ew", padx=8
+        )
+
+        ttk.Button(button_frame, text="退出", command=self._handle_close).grid(row=0, column=5, sticky="ew", padx=(8, 0))
 
         log_frame = ttk.Frame(self, padding=(16, 0, 16, 16))
         log_frame.grid(row=2, column=0, sticky="nsew")
@@ -496,6 +567,38 @@ class SyncApp(tk.Tk):
         selected_dir = filedialog.askdirectory(initialdir=self.save_dir_var.get() or str(BASE_DIR))
         if selected_dir:
             self.save_dir_var.set(selected_dir)
+
+    def _choose_plot_csv(self) -> None:
+        """这个函数用于选择要绘图的 CSV 文件。"""
+        selected_file = filedialog.askopenfilename(
+            title="选择要绘图的 CSV 文件",
+            initialdir=self.save_dir_var.get() or str(BASE_DIR),
+            filetypes=[("CSV 文件", "*.csv")],
+        )
+        if selected_file:
+            self.plot_csv_path_var.set(selected_file)
+
+    def _open_plot_csv(self) -> None:
+        """这个函数用于打开 CSV 波形查看器。"""
+        csv_path = Path(self.plot_csv_path_var.get().strip())
+        if not csv_path:
+            messagebox.showerror("参数错误", "请先选择一个 CSV 文件。")
+            return
+        if not csv_path.exists():
+            messagebox.showerror("文件不存在", f"找不到文件：{csv_path}")
+            return
+
+        viewer_path = BASE_DIR / "csv.py"
+        try:
+            subprocess.Popen(
+                [sys.executable, str(viewer_path), str(csv_path)],
+                cwd=str(BASE_DIR),
+            )
+        except OSError as exc:
+            messagebox.showerror("打开失败", f"无法启动 CSV 绘图窗口：{exc}")
+            return
+
+        self._log("info", f"已打开 CSV 绘图窗口：{csv_path}")
 
     def _log(self, level: str, message: str) -> None:
         """这个函数用于把日志消息压入界面队列。"""
@@ -624,6 +727,7 @@ class SyncApp(tk.Tk):
         elif isinstance(result, CardSearchResult):
             self._handle_card_search_result(result)
         elif isinstance(result, SyncRunResult):
+            self.plot_csv_path_var.set(str(result.csv_path))
             self._log("info", f"同步启动时间差约 {result.sync_delta_ms:.3f} ms。")
             self._log("info", f"采集共收到 {result.packet_count} 包，每通道约 {result.sample_count} 点。")
             self._log("info", f"位移台 75V 回读 {result.reached_voltage:.2f} V，回零回读 {result.back_voltage:.2f} V。")
